@@ -1,21 +1,18 @@
+import logging
 import mimetypes
-import uuid
-from datetime import datetime
+from pathlib import Path
 
 from fastapi import APIRouter, File, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 
 from app.config import settings
-from app.exceptions import ProcessingError
-from app.schemas.image import (
-    AssetLinks,
-    ImageUploadResponse,
-    ImageUploadResult,
-    build_asset_links,
-)
+from app.exceptions import AppError, ImageValidationError, ProcessingError
+from app.schemas.image import AssetLinks, build_asset_links
+from app.services.auto_watermark import auto_remove_watermark
 from app.services.files import resolve_storage_path
-from app.services.storage import save_mask_upload, save_upload
-from app.services.watermark import remove_watermark
+from app.services.validation import validate_image_stream
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/images", tags=["images"])
 
@@ -65,67 +62,84 @@ async def stream_image(folder: str, filename: str) -> FileResponse:
     )
 
 
-@router.post("/upload", response_model=ImageUploadResponse)
-async def upload_image(
-    file: UploadFile = File(..., description="Image file to process"),
-    mask: UploadFile | None = File(
-        None, description="Mask image (white = watermark region)"
-    ),
-) -> ImageUploadResponse:
-    """
-    Upload image (and optional mask). When mask is present, inpaint and return
-    view/stream links for before & after comparison on the frontend.
-    """
-    uploaded = await save_upload(file, label="原图")
-    original_links = _links("uploads", uploaded.stored_name)
+def _validate_upload_filename(filename: str | None) -> str:
+    if not filename:
+        raise ImageValidationError("缺少文件名", code="MISSING_FILENAME")
+    suffix = Path(filename).suffix.lower()
+    if suffix not in settings.allowed_extensions:
+        allowed = ", ".join(sorted(settings.allowed_extensions))
+        raise ImageValidationError(
+            f"不支持的文件扩展名「{suffix}」，允许：{allowed}",
+            code="UNSUPPORTED_EXTENSION",
+        )
+    return suffix
 
-    if mask is None:
-        return ImageUploadResponse(
-            message="上传成功；请同时提供掩膜以进行去水印处理",
-            file=uploaded,
-            original=original_links,
-            original_url=original_links.view,
+
+@router.post(
+    "/upload",
+    responses={
+        200: {"content": {"image/jpeg": {}}},
+        400: {"description": "Invalid image"},
+        422: {"description": "Processing failed"},
+    },
+)
+async def upload_image(
+    file: UploadFile = File(..., description="Image file (auto OCR watermark removal)"),
+) -> StreamingResponse:
+    """
+    Upload an image, auto-detect text watermarks via EasyOCR, inpaint, and
+    stream the repaired JPEG back to the client.
+    """
+    _validate_upload_filename(file.filename)
+    content = await file.read()
+
+    if not content:
+        raise ImageValidationError("文件为空", code="EMPTY_FILE")
+    if len(content) > settings.max_upload_bytes:
+        raise AppError(
+            f"文件超过 {settings.max_upload_size_mb} MB 大小限制",
+            code="FILE_TOO_LARGE",
+            status_code=413,
         )
 
-    mask_saved = await save_mask_upload(mask)
-    output_name = f"{uuid.uuid4().hex}.jpg"
-    output_path = settings.output_dir.resolve() / output_name
+    try:
+        validate_image_stream(content, label="原图")
+    except ImageValidationError:
+        raise
+    except Exception as exc:
+        raise ImageValidationError(
+            "图片已损坏或格式不受支持，请上传 JPG、PNG、WebP 等有效图片",
+            code="CORRUPTED_IMAGE",
+        ) from exc
 
     try:
-        remove_watermark(uploaded.path, mask_saved.path, output_path=output_path)
-    except FileNotFoundError as exc:
-        raise ProcessingError(
-            "处理失败：找不到已上传的图片或掩膜文件",
-            code="FILE_NOT_FOUND",
-        ) from exc
+        result_io = auto_remove_watermark(content)
     except ValueError as exc:
-        raise ProcessingError(str(exc), code="INVALID_MASK") from exc
+        msg = str(exc)
+        if "Invalid" in msg or "corrupted" in msg.lower() or "Empty" in msg:
+            raise ImageValidationError(
+                "无法解析图片，请确认文件为有效的 JPG/PNG/WebP 格式",
+                code="INVALID_IMAGE",
+            ) from exc
+        if "未检测到" in msg:
+            raise ProcessingError(msg, code="NO_TEXT_DETECTED") from exc
+        raise ProcessingError(msg, code="PROCESSING_FAILED") from exc
+    except ImageValidationError:
+        raise
+    except ProcessingError:
+        raise
     except Exception as exc:
+        logger.exception("auto_remove_watermark failed")
         raise ProcessingError(
-            "去水印处理失败，请检查掩膜是否覆盖水印区域后重试",
+            "自动去水印处理失败，请稍后重试",
             code="INPAINT_FAILED",
         ) from exc
 
-    if not output_path.is_file() or output_path.stat().st_size == 0:
-        raise ProcessingError("处理未生成有效结果图片", code="EMPTY_RESULT")
-
-    result_meta = ImageUploadResult(
-        filename=output_name,
-        stored_name=output_name,
-        content_type="image/jpeg",
-        size_bytes=output_path.stat().st_size,
-        path=str(output_path),
-        uploaded_at=datetime.utcnow(),
-    )
-    processed_links = _links("outputs", output_name)
-
-    return ImageUploadResponse(
-        message="上传并完成去水印处理",
-        file=uploaded,
-        mask=mask_saved,
-        result=result_meta,
-        original=original_links,
-        processed=processed_links,
-        original_url=original_links.view,
-        result_url=processed_links.view,
+    return StreamingResponse(
+        result_io,
+        media_type="image/jpeg",
+        headers={
+            "Content-Disposition": 'inline; filename="result.jpg"',
+            "Cache-Control": "no-store",
+        },
     )

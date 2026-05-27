@@ -1,3 +1,4 @@
+import logging
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -8,13 +9,20 @@ from app.api.routes import images_router
 from app.api.routes.images import upload_image
 from app.config import settings
 from app.handlers import register_exception_handlers
-from app.schemas.image import ImageUploadResponse
+from app.services.auto_watermark import init_ocr_reader
+
+logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     settings.upload_dir.mkdir(parents=True, exist_ok=True)
     settings.output_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        init_ocr_reader()
+        logger.info("EasyOCR preloaded at startup")
+    except Exception as exc:
+        logger.warning("EasyOCR preload skipped: %s", exc)
     yield
 
 
@@ -42,14 +50,12 @@ app.add_api_route(
     upload_image,
     methods=["POST"],
     tags=["images"],
-    response_model=ImageUploadResponse,
 )
 app.add_api_route(
     "/api/v1/upload",
     upload_image,
     methods=["POST"],
     tags=["images"],
-    response_model=ImageUploadResponse,
 )
 
 
@@ -59,7 +65,7 @@ async def root() -> dict:
         "name": settings.app_name,
         "docs": "/docs",
         "health": "/health",
-        "upload": "POST /upload 或 POST /api/v1/images/upload",
+        "upload": "POST /upload（自动 OCR 去水印，返回 image/jpeg 流）",
         "frontend": "http://127.0.0.1:5173",
     }
 
